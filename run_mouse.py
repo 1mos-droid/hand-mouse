@@ -1,296 +1,214 @@
-import cv2
-import mediapipe as mp
-from mediapipe.python import solutions as mp_solutions # type: ignore
-import pyautogui
-import numpy as np
-import time
-from collections import deque
-import pygetwindow as gw
+"""Track a hand locally and translate gestures into desktop input."""
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import platform
+import shutil
+import subprocess
+import sys
+from tempfile import NamedTemporaryFile
+from time import monotonic, sleep
+from urllib.request import urlopen
 
-class GestureController:
-    def __init__(self, cam_id=0, frame_reduction=200, smoothing=5, click_distance=30, swipe_threshold=50, swipe_vertical_threshold=40, scroll_threshold=20):
-        self.cam_id = cam_id
-        self.frame_reduction = frame_reduction
-        self.smoothing = smoothing
-        self.click_distance = click_distance
-        self.swipe_threshold = swipe_threshold
-        self.swipe_vertical_threshold = swipe_vertical_threshold
-        self.scroll_threshold = scroll_threshold
-        
-        pyautogui.FAILSAFE = True
-        self.screen_width, self.screen_height = pyautogui.size()
+from gestures import Gestures
 
-        self.mp_hands = mp_solutions.hands
-        self.mp_drawing = mp_solutions.drawing_utils
-        self.hands = self.mp_hands.Hands(
-            max_num_hands=1,
-            min_detection_confidence=0.7,
-            min_tracking_confidence=0.5
-        )
+MODEL_URL = ("https://storage.googleapis.com/mediapipe-models/hand_landmarker/"
+             "hand_landmarker/float16/1/hand_landmarker.task")
+MODEL_SHA256 = "fbc2a30080c3c557093b5ddfc334698132eb341044ccee322ccf8bcf3607cde1"
+WINDOW = "Hand Mouse (Q: quit)"
 
-        self.cap = cv2.VideoCapture(self.cam_id)
-        if not self.cap.isOpened():
-            print(f"Error: Could not open camera with ID {self.cam_id}.")
-            return
 
-        self.plocX, self.plocY = 0, 0
-        self.clocX, self.clocY = 0, 0
+def model_path(custom):
+    if custom is not None:
+        if not custom.is_file():
+            raise RuntimeError(f"Model does not exist: {custom}")
+        return custom
+    cache = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache")) / "hand-mouse"
+    path = cache / "hand_landmarker-v1.task"
 
-        self.last_action_time = 0
-        self.action_cooldown = 1.0
+    def valid(p):
+        return p.is_file() and hashlib.sha256(p.read_bytes()).hexdigest() == MODEL_SHA256
 
-        self.swipe_history = deque(maxlen=10)
-        self.swipe_history_y = deque(maxlen=10)
-        self.scroll_history = deque(maxlen=10)
-        self.volume_history = deque(maxlen=10)
+    if valid(path):
+        return path
+    cache.mkdir(parents=True, exist_ok=True)
+    print("Downloading the MediaPipe hand model (first run only)…", flush=True)
+    tmp = None
+    try:
+        with NamedTemporaryFile(dir=cache, delete=False) as f:
+            tmp = Path(f.name)
+            with urlopen(MODEL_URL, timeout=25) as response:
+                f.write(response.read(12_000_001))
+        if not valid(tmp):
+            raise RuntimeError("The downloaded hand model did not match its checksum.")
+        tmp.replace(path)
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+    return path
 
-    def are_fingers_up(self, hand_landmarks):
-        finger_tips_y = [
-            hand_landmarks.landmark[self.mp_hands.HandLandmark.THUMB_TIP].y,
-            hand_landmarks.landmark[self.mp_hands.HandLandmark.INDEX_FINGER_TIP].y,
-            hand_landmarks.landmark[self.mp_hands.HandLandmark.MIDDLE_FINGER_TIP].y,
-            hand_landmarks.landmark[self.mp_hands.HandLandmark.RING_FINGER_TIP].y,
-            hand_landmarks.landmark[self.mp_hands.HandLandmark.PINKY_TIP].y
-        ]
-        finger_pips_y = [
-            hand_landmarks.landmark[self.mp_hands.HandLandmark.THUMB_IP].y,
-            hand_landmarks.landmark[self.mp_hands.HandLandmark.INDEX_FINGER_PIP].y,
-            hand_landmarks.landmark[self.mp_hands.HandLandmark.MIDDLE_FINGER_PIP].y,
-            hand_landmarks.landmark[self.mp_hands.HandLandmark.RING_FINGER_PIP].y,
-            hand_landmarks.landmark[self.mp_hands.HandLandmark.PINKY_PIP].y
-        ]
-        for i in range(5):
-            if finger_tips_y[i] > finger_pips_y[i]:
-                return False
-        return True
 
-    def is_two_fingers_up(self, hand_landmarks):
-        index_tip = hand_landmarks.landmark[self.mp_hands.HandLandmark.INDEX_FINGER_TIP]
-        index_pip = hand_landmarks.landmark[self.mp_hands.HandLandmark.INDEX_FINGER_PIP]
-        middle_tip = hand_landmarks.landmark[self.mp_hands.HandLandmark.MIDDLE_FINGER_TIP]
-        middle_pip = hand_landmarks.landmark[self.mp_hands.HandLandmark.MIDDLE_FINGER_PIP]
-        ring_tip = hand_landmarks.landmark[self.mp_hands.HandLandmark.RING_FINGER_TIP]
-        ring_pip = hand_landmarks.landmark[self.mp_hands.HandLandmark.RING_FINGER_PIP]
-        pinky_tip = hand_landmarks.landmark[self.mp_hands.HandLandmark.PINKY_TIP]
-        pinky_pip = hand_landmarks.landmark[self.mp_hands.HandLandmark.PINKY_PIP]
+def is_wayland():
+    return (os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland"
+            or bool(os.environ.get("WAYLAND_DISPLAY")))
 
-        if not (index_tip.y < index_pip.y and middle_tip.y < middle_pip.y):
-            return False
-        
-        if not (ring_tip.y > ring_pip.y and pinky_tip.y > pinky_pip.y):
-            return False
 
-        return True
+class Desktop:
+    def __init__(self):
+        import pyautogui
 
-    def is_thumbs_up(self, hand_landmarks):
-        thumb_tip = hand_landmarks.landmark[self.mp_hands.HandLandmark.THUMB_TIP]
-        thumb_ip = hand_landmarks.landmark[self.mp_hands.HandLandmark.THUMB_IP]
-        
-        if thumb_tip.y > thumb_ip.y:
-            return False
+        self.gui = pyautogui
+        self.system = platform.system()
+        self.xdotool = shutil.which("xdotool") if self.system == "Linux" else None
+        self.wpctl = shutil.which("wpctl") if self.system == "Linux" else None
+        self.warned = set()
+        self.gui.FAILSAFE = True
+        self.gui.PAUSE = 0  # default 100 ms pause makes every camera frame lag
+        self.size = tuple(self.gui.size())
 
-        finger_tips = [
-            hand_landmarks.landmark[self.mp_hands.HandLandmark.INDEX_FINGER_TIP],
-            hand_landmarks.landmark[self.mp_hands.HandLandmark.MIDDLE_FINGER_TIP],
-            hand_landmarks.landmark[self.mp_hands.HandLandmark.RING_FINGER_TIP],
-            hand_landmarks.landmark[self.mp_hands.HandLandmark.PINKY_TIP]
-        ]
-        finger_pips = [
-            hand_landmarks.landmark[self.mp_hands.HandLandmark.INDEX_FINGER_PIP],
-            hand_landmarks.landmark[self.mp_hands.HandLandmark.MIDDLE_FINGER_PIP],
-            hand_landmarks.landmark[self.mp_hands.HandLandmark.RING_FINGER_PIP],
-            hand_landmarks.landmark[self.mp_hands.HandLandmark.PINKY_PIP]
-        ]
-        for i in range(4):
-            if finger_tips[i].y < finger_pips[i].y:
-                return False
-        return True
+    def warn(self, message):
+        if message not in self.warned:
+            print(message, file=sys.stderr)
+            self.warned.add(message)
 
-    def is_fist(self, hand_landmarks):
-        finger_tips = [
-            hand_landmarks.landmark[self.mp_hands.HandLandmark.INDEX_FINGER_TIP],
-            hand_landmarks.landmark[self.mp_hands.HandLandmark.MIDDLE_FINGER_TIP],
-            hand_landmarks.landmark[self.mp_hands.HandLandmark.RING_FINGER_TIP],
-            hand_landmarks.landmark[self.mp_hands.HandLandmark.PINKY_TIP]
-        ]
-        finger_pips = [
-            hand_landmarks.landmark[self.mp_hands.HandLandmark.INDEX_FINGER_PIP],
-            hand_landmarks.landmark[self.mp_hands.HandLandmark.MIDDLE_FINGER_PIP],
-            hand_landmarks.landmark[self.mp_hands.HandLandmark.RING_FINGER_PIP],
-            hand_landmarks.landmark[self.mp_hands.HandLandmark.PINKY_PIP]
-        ]
-        for i in range(4):
-            if finger_tips[i].y < finger_pips[i].y:
-                return False
-        return True
+    def command(self, args):
+        try:
+            subprocess.run(args, check=True, timeout=2, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError):
+            self.warn(f"{Path(args[0]).name} could not perform this gesture on your desktop.")
 
-    def is_palm_open(self, hand_landmarks):
-        finger_tips = [
-            hand_landmarks.landmark[self.mp_hands.HandLandmark.INDEX_FINGER_TIP],
-            hand_landmarks.landmark[self.mp_hands.HandLandmark.MIDDLE_FINGER_TIP],
-            hand_landmarks.landmark[self.mp_hands.HandLandmark.RING_FINGER_TIP],
-            hand_landmarks.landmark[self.mp_hands.HandLandmark.PINKY_TIP]
-        ]
-        finger_pips = [
-            hand_landmarks.landmark[self.mp_hands.HandLandmark.INDEX_FINGER_PIP],
-            hand_landmarks.landmark[self.mp_hands.HandLandmark.MIDDLE_FINGER_PIP],
-            hand_landmarks.landmark[self.mp_hands.HandLandmark.RING_FINGER_PIP],
-            hand_landmarks.landmark[self.mp_hands.HandLandmark.PINKY_PIP]
-        ]
-        
-        for i in range(4):
-            if finger_tips[i].y > finger_pips[i].y:
-                return False
-        return True
-
-    def handle_gestures(self, hand_landmarks, frame_width, frame_height):
-        current_time = time.time()
-        
-        if self.is_fist(hand_landmarks):
-            if current_time - self.last_action_time > self.action_cooldown:
-                print("Fist detected, closing window.")
-                pyautogui.hotkey('alt', 'f4')
-                self.last_action_time = current_time
-            self.clear_histories()
-            return
-
-        if self.are_fingers_up(hand_landmarks):
-            wrist_y = hand_landmarks.landmark[self.mp_hands.HandLandmark.WRIST].y * frame_height
-            self.swipe_history_y.append(wrist_y)
-            if len(self.swipe_history_y) == self.swipe_history_y.maxlen:
-                if self.swipe_history_y[-1] - self.swipe_history_y[0] > self.swipe_vertical_threshold:
-                    if current_time - self.last_action_time > self.action_cooldown:
-                        print("Downward swipe with five fingers detected, minimizing window.")
-                        try:
-                            active_window = gw.getActiveWindow()
-                            if active_window:
-                                active_window.minimize()
-                        except Exception as e:
-                            print(f"Could not minimize window: {e}")
-                        self.last_action_time = current_time
-                        self.clear_histories()
-            return
-        
-        if self.is_two_fingers_up(hand_landmarks):
-            index_y = hand_landmarks.landmark[self.mp_hands.HandLandmark.INDEX_FINGER_TIP].y * frame_height
-            self.scroll_history.append(index_y)
-            if len(self.scroll_history) == self.scroll_history.maxlen:
-                if self.scroll_history[0] - self.scroll_history[-1] > self.scroll_threshold:
-                    print("Scrolling up")
-                    pyautogui.scroll(20) 
-                    self.scroll_history.clear()
-                elif self.scroll_history[-1] - self.scroll_history[0] > self.scroll_threshold:
-                    print("Scrolling down")
-                    pyautogui.scroll(-20)
-                    self.scroll_history.clear()
-            return
-
-        if self.is_thumbs_up(hand_landmarks):
-            thumb_x = hand_landmarks.landmark[self.mp_hands.HandLandmark.THUMB_TIP].x * frame_width
-            self.volume_history.append(thumb_x)
-            if len(self.volume_history) == self.volume_history.maxlen:
-                if self.volume_history[-1] - self.volume_history[0] > self.swipe_threshold:
-                    if current_time - self.last_action_time > self.action_cooldown:
-                        print("Volume up")
-                        pyautogui.press('volumeup')
-                        self.last_action_time = current_time
-                        self.volume_history.clear()
-                elif self.volume_history[0] - self.volume_history[-1] > self.swipe_threshold:
-                    if current_time - self.last_action_time > self.action_cooldown:
-                        print("Volume down")
-                        pyautogui.press('volumedown')
-                        self.last_action_time = current_time
-                        self.volume_history.clear()
-            return
-
-        if self.is_palm_open(hand_landmarks):
-            print("Palm is open")
-            wrist_x = hand_landmarks.landmark[self.mp_hands.HandLandmark.WRIST].x * frame_width
-            self.swipe_history.append(wrist_x)
-
-            if len(self.swipe_history) == self.swipe_history.maxlen:
-                if self.swipe_history[-1] - self.swipe_history[0] > self.swipe_threshold:
-                    if current_time - self.last_action_time > self.action_cooldown:
-                        print("Swipe right detected.")
-                        pyautogui.hotkey('alt', 'tab')
-                        self.last_action_time = current_time
-                        self.swipe_history.clear()
-                elif self.swipe_history[0] - self.swipe_history[-1] > self.swipe_threshold:
-                    if current_time - self.last_action_time > self.action_cooldown:
-                        print("Swipe left detected.")
-                        pyautogui.hotkey('alt', 'shift', 'tab')
-                        self.last_action_time = current_time
-                        self.swipe_history.clear()
-        else:
-            self.clear_histories()
-            self.handle_mouse_movement(hand_landmarks, frame_width, frame_height)
-
-    def clear_histories(self):
-        self.swipe_history.clear()
-        self.swipe_history_y.clear()
-        self.scroll_history.clear()
-        self.volume_history.clear()
-
-    def handle_mouse_movement(self, hand_landmarks, frame_width, frame_height):
-        index_tip = hand_landmarks.landmark[self.mp_hands.HandLandmark.INDEX_FINGER_TIP]
-        thumb_tip = hand_landmarks.landmark[self.mp_hands.HandLandmark.THUMB_TIP]
-
-        x1 = int(index_tip.x * frame_width)
-        y1 = int(index_tip.y * frame_height)
-        x2 = int(thumb_tip.x * frame_width)
-        y2 = int(thumb_tip.y * frame_height)
-
-        x3 = np.interp(x1, (self.frame_reduction, frame_width - self.frame_reduction), (0, self.screen_width))
-        y3 = np.interp(y1, (self.frame_reduction, frame_height - self.frame_reduction), (0, self.screen_height))
-
-        self.clocX = self.plocX + (x3 - self.plocX) / self.smoothing
-        self.clocY = self.plocY + (y3 - self.plocY) / self.smoothing
-        
-        pyautogui.moveTo(self.clocX, self.clocY)
-        self.plocX, self.plocY = self.clocX, self.clocY
-
-        distance = ((x2 - x1)**2 + (y2 - y1)**2)**0.5
-        print(f"Distance: {distance:.2f}")
-        if distance < self.click_distance:
-            if time.time() - self.last_action_time > self.action_cooldown:
-                pyautogui.click()
-                self.last_action_time = time.time()
-                print("Clicked")
-
-    def run(self):
-        print("System started. Press 'q' to exit.")
-        while True:
-            success, frame = self.cap.read()
-            if not success:
-                print("Ignoring empty camera frame.")
-                continue
-
-            frame = cv2.flip(frame, 1)
-            frame_height, frame_width, _ = frame.shape
-            rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            
-            cv2.rectangle(frame, (self.frame_reduction, self.frame_reduction), 
-                         (frame_width - self.frame_reduction, frame_height - self.frame_reduction),
-                         (255, 0, 255), 2)
-
-            results = self.hands.process(rgb_frame)
-
-            if results.multi_hand_landmarks:
-                print("Hand detected.")
-                for hand_landmarks in results.multi_hand_landmarks:
-                    self.mp_drawing.draw_landmarks(frame, hand_landmarks, self.mp_hands.HAND_CONNECTIONS)
-                    self.handle_gestures(hand_landmarks, frame_width, frame_height)
+    def send(self, action):
+        gui = self.gui
+        kind, *args = action
+        app_key = "command" if self.system == "Darwin" else "alt"
+        if kind == "move":
+            gui.moveTo(*args)
+        elif kind == "click":
+            gui.click()
+        elif kind == "scroll":
+            gui.scroll(*args)
+        elif kind == "switch":
+            gui.hotkey(app_key, *(() if args[0] else ("shift",)), "tab")
+        elif kind == "close":
+            gui.hotkey("command", "w") if self.system == "Darwin" else gui.hotkey("alt", "f4")
+        elif kind == "minimize":
+            if self.xdotool:
+                self.command([self.xdotool, "getactivewindow", "windowminimize"])
+            elif self.system == "Darwin":
+                gui.hotkey("command", "m")
+            elif self.system == "Windows":
+                gui.hotkey("win", "down")
             else:
-                print("No hand detected.")
-                self.clear_histories()
+                self.warn("Install xdotool to enable the minimize gesture on X11.")
+        elif kind == "volume":
+            if self.wpctl:
+                self.command([self.wpctl, "set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@", "5%+" if args[0] else "5%-"])
+            else:
+                gui.press("volumeup" if args[0] else "volumedown")
 
-            cv2.imshow('Gesture Controller', frame)
-            if cv2.waitKey(1) & 0xFF == ord('q'):
-                break
 
-        self.cap.release()
-        cv2.destroyAllWindows()
+def run(args, cv2, mp, desktop):
+    cap = cv2.VideoCapture(str(args.video) if args.video else args.camera)
+    tracked = frames = missed = 0
+    try:
+        source = f"video {args.video}" if args.video else f"camera {args.camera}"
+        if not cap.isOpened():
+            raise RuntimeError(f"Could not open {source}. Check camera access, close other camera apps, or try --camera 1.")
+        vision = mp.tasks.vision
+        config = vision.HandLandmarkerOptions(
+            base_options=mp.tasks.BaseOptions(model_asset_path=str(model_path(args.model))),
+            running_mode=vision.RunningMode.VIDEO, num_hands=1,
+        )
+        gestures = Gestures(*(desktop.size if desktop else (1280, 720)), allow_close=args.allow_close)
+        last_ts = -1
+        print("Hand Mouse started." + (" Preview only: no desktop input." if desktop is None else ""), flush=True)
+        with vision.HandLandmarker.create_from_options(config) as detector:
+            while True:
+                ok, frame = cap.read()
+                if not ok:
+                    if args.video:
+                        if not frames:
+                            raise RuntimeError(f"No decodable frames in {source}.")
+                        break
+                    missed += 1
+                    gestures.reset()
+                    if missed >= 15:
+                        raise RuntimeError(f"No frames from {source}. Check the camera or try another index.")
+                    if not args.headless and cv2.waitKey(10) & 255 == ord("q"):
+                        break
+                    sleep(.05)
+                    continue
+                missed = 0
+                frames += 1
+                frame = cv2.flip(frame, 1)
+                height, width = frame.shape[:2]
+                rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                now = monotonic()
+                clock_ms = cap.get(cv2.CAP_PROP_POS_MSEC) if args.video else now * 1000
+                ts = max(last_ts + 1, int(clock_ms))
+                last_ts = ts
+                hands = detector.detect_for_video(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb), ts).hand_landmarks
+                points = hands[0] if hands else None
+                tracked += bool(points)
+                actions = gestures.step(points, width / height, ts / 1000)
+                if desktop:
+                    try:
+                        for action in actions:
+                            desktop.send(action)
+                    except desktop.gui.FailSafeException:
+                        print("Stopped by PyAutoGUI failsafe.")
+                        break
+                if not args.headless:
+                    cv2.rectangle(frame, (int(.15 * width), int(.15 * height)),
+                                  (int(.85 * width), int(.85 * height)), (255, 0, 255), 2)
+                    if points:
+                        for p in points:
+                            cv2.circle(frame, (int(p.x * width), int(p.y * height)), 3, (0, 255, 0), -1)
+                    label = ("PREVIEW | " if not desktop else "") + (gestures.mode or "Show one hand")
+                    cv2.putText(frame, label, (12, 28), cv2.FONT_HERSHEY_SIMPLEX, .65, (0, 255, 0), 2)
+                    cv2.imshow(WINDOW, frame)
+                    if cv2.waitKey(1) & 255 == ord("q") or cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) < 1:
+                        break
+    finally:
+        cap.release()
+        if not args.headless:
+            cv2.destroyAllWindows()
+    print(f"Tracked a hand in {tracked}/{frames} frames.")
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--camera", type=int, default=0, help="webcam index (default: 0)")
+    parser.add_argument("--preview", action="store_true", help="show tracking without moving the real mouse")
+    parser.add_argument("--video", type=Path, help="test on a saved clip without sending desktop input")
+    parser.add_argument("--headless", action="store_true", help="skip the GUI in preview or video mode")
+    parser.add_argument("--model", type=Path, help="use an existing MediaPipe Hand Landmarker task file")
+    parser.add_argument("--allow-close", action="store_true", help="enable the optional held-fist close shortcut")
+    args = parser.parse_args(argv)
+    preview = args.preview or args.video is not None
+    if args.headless and not preview:
+        parser.error("--headless requires --preview or --video")
+    if args.camera < 0:
+        parser.error("--camera must be non-negative")
+    if platform.system() == "Linux":
+        if is_wayland() and not preview:
+            parser.error("Native Wayland input is not supported. Log into an X11 session for mouse control, or add --preview to test tracking.")
+        if not args.headless and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+            parser.error("No graphical display. Open a desktop session, or use --preview --headless.")
+    try:
+        import cv2
+        import mediapipe as mp
+
+        return run(args, cv2, mp, None if preview else Desktop())
+    except KeyboardInterrupt:
+        print("\nStopped.")
+        return 130
+    except (ImportError, OSError, RuntimeError, ValueError) as exc:
+        print(f"Hand Mouse: {exc}", file=sys.stderr)
+        return 1
+
 
 if __name__ == "__main__":
-    controller = GestureController()
-    controller.run()
+    sys.exit(main())
