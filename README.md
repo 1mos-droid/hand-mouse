@@ -1,68 +1,41 @@
-# Hand-Controlled Mouse
+# Hand Mouse
 
-This project allows you to control your computer's mouse using hand gestures captured through your webcam. It uses computer vision to track your hand movements and translate them into mouse actions, such as moving the cursor and clicking.
+Use a webcam to move and click the mouse, scroll, switch apps and control volume. Hand tracking runs locally; footage isn't uploaded. The first run downloads a verified MediaPipe hand model.
 
-## Technologies Used
+## Run on Arch Linux
 
-*   **Python**: The core programming language for the application.
-*   **OpenCV**: Used for capturing video from the webcam and processing images.
-*   **MediaPipe**: Google's open-source framework for building multimodal (e.g., video, audio, any time series data) applied ML pipelines. We use it for hand tracking.
-*   **PyAutoGUI**: A cross-platform GUI automation Python module used to programmatically control the mouse and keyboard.
-*   **NumPy**: A fundamental package for scientific computing with Python, used here for numerical operations.
-*   **PyGetWindow**: Used to control application windows, for example, to minimize them.
-
-## Gestures
-
-*   **Mouse Movement**: Move the cursor by moving your index finger.
-*   **Clicking**: Perform a click by pinching your thumb and index finger together.
-*   **Close Window**: Make a fist to close the current active window (sends `Alt+F4`).
-*   **Switch Window (Forward)**: With an open palm, swipe your hand to the right to switch to the next window (sends `Alt+Tab`).
-*   **Switch Window (Backward)**: With an open palm, swipe your hand to the left to switch to the previous window (sends `Alt+Shift+Tab`).
-*   **Minimize Window**: Hold all five fingers up and swipe downwards to minimize the active window.
-*   **Scrolling**: Hold your index and middle fingers up and move your hand up or down to scroll.
-*   **Volume Control**: Make a "thumbs up" gesture and move your hand left to decrease volume or right to increase volume.
-
-## Setup and Installation
-
-1.  **Clone the repository:**
-    ```bash
-    git clone https://github.com/1mos-droid/hand-mouse.git
-    cd hand-mouse
-    ```
-
-2.  **Create and activate a virtual environment:**
-    ```bash
-    # For Windows
-    python -m venv venv
-    venv\Scripts\activate
-
-    # For macOS/Linux
-    python3 -m venv venv
-    source venv/bin/activate
-    ```
-
-3.  **Install the required dependencies:**
-    ```bash
-    pip install -r requirements.txt
-    ```
-
-## How to Run
-
-Execute the main script to start the application:
+Use an **X11** desktop session (for example, XFCE on X11) for real cursor control. In a native Wayland session, use preview mode to check the camera and hand tracking; this app does not inject Wayland input.
 
 ```bash
+git clone https://github.com/1mos-droid/hand-mouse.git
+cd hand-mouse
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+python run_mouse.py --preview
 python run_mouse.py
 ```
 
-A window will appear showing your webcam feed. Place your hand in the frame to begin controlling the mouse. Press `q` with the video window in focus to quit the application.
+If your system Python cannot install the dependency wheels, use Python 3.12, then recreate `.venv` with it. Don't activate the old `venv` folder from earlier versions: it was built on Windows and is not portable. On Windows, use `.venv\Scripts\activate` in Command Prompt; on macOS use the same activation command as Linux and grant Accessibility and Camera permissions if prompted. Camera and desktop integration on macOS and Windows have not been tested for this update.
 
-## Calibration
+Press **Q** with the camera window focused or **Ctrl+C** in the terminal to stop. Moving the physical mouse into a screen corner triggers PyAutoGUI's emergency stop.
 
-You can fine-tune the controls by editing the parameters in the `GestureController` class in `run_mouse.py`:
+## Gestures
 
-*   `smoothing`: A higher value will make the cursor movement smoother but might add a slight delay.
-*   `click_distance`: The distance (in pixels on the camera feed) between your thumb and index finger to trigger a click.
-*   `swipe_threshold`: The horizontal distance (in pixels) your hand needs to move to trigger a window-switching swipe.
-*   `swipe_vertical_threshold`: The vertical distance your hand needs to move to trigger the minimize-window gesture.
-*   `scroll_threshold`: The vertical distance your hand needs to move to trigger scrolling.
-*   `cam_id`: If you have multiple cameras, you may need to change this value (e.g., to `1`, `2`, etc.).
+| Pose | Action |
+|---|---|
+| Index finger out | Move the pointer. The outlined area maps to the primary screen. |
+| Bring your thumb and index finger together, then release | One click per pinch. Open your fingers first if you lose tracking. |
+| Index and middle fingers out, others folded | Move up/down to scroll. |
+| Open palm, swipe left/right | Switch applications. |
+| Open palm, swipe down | Minimize the active window. On Arch/X11, install the optional `xdotool` package. |
+| Thumbs up, move left/right | Lower/raise volume. On PipeWire, uses `wpctl` when available. |
+| Close and hold your fist | Off by default. Pass `--allow-close` to enable, and start from an open pose. |
+
+## If it doesn't work
+
+- Camera won't open: close apps using it, check system camera permissions, and try `python run_mouse.py --preview --camera 1`. Try `0` for the built-in camera.
+- Preview shows landmarks but the pointer doesn't move: drop `--preview` and on Linux check `echo "$XDG_SESSION_TYPE"`. Native Wayland isn't supported for pointer actions.
+- The first-run download cannot finish: download the [official Hand Landmarker model](https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task) on a network that can reach it, then pass `--model /path/to/hand_landmarker.task`.
+- Test safely from a recording: `python run_mouse.py --video hand-test.mp4 --headless`. Without `--headless`, it opens the preview. A saved clip **never** controls the desktop.
+- Run the regression suite: `python -m unittest discover -v`. No camera or display is needed.
